@@ -239,6 +239,7 @@ python examples/chat.py -h
 | **GLM 4.7 Flash**                                 | `Glm4MoeLiteForCausalLM`                                                      |            |                       |
 | **GLM 5.2**                                       | `GlmMoeDsaForCausalLM`                                                        |            |                       |
 | **GLM 5.3-Flash**                                 | `Glm5NextForConditionalGeneration`                                            |     ✓     |                       |
+| **GLM 5.4** (text)                                | `GlmLoopForConditionalGeneration`                                             |           |                       |
 | **GPT-OSS**                                       | `GptOssForCausalLM`                                                           |            |                       |
 | **HyperCLOVAX**                                   | `HyperCLOVAXForCausalLM`<br>`HCXVisionV2ForCausalLM`                          |     ✓     |                       |
 | **Hy3**                                           | `HYV3ForCausalLM`                                                             |            |                       |

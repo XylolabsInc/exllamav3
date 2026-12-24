@@ -25,6 +25,7 @@ from .glm4v_moe import Glm4VMoeModel
 from .glm4_moe_lite import Glm4MoeLiteModel
 from .glm_moe_dsa import GlmMoeDsaModel
 from .glm5_next import Glm5NextModel
+from .glm_loop import GlmLoopModel
 from .gpt_oss import GptOssModel
 from .hcxvisionv2 import HCXVisionV2Model
 from .hy_v3 import HyV3Model
@@ -108,6 +109,7 @@ ARCHITECTURES = {
         Glm4MoeLiteModel,
         GlmMoeDsaModel,
         Glm5NextModel,
+        GlmLoopModel,
         KimiLinearModel,
         BailingHybridModel,
         GptOssModel,
