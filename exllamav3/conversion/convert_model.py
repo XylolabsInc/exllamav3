@@ -1617,8 +1617,6 @@ def main(args, job_state):
     state_slot = model.caps.get("calibration_state_slot")
     schedule = model.conversion_schedule()
     pending_H = load_pending_captures(args, job_state)
-    if any(mode == "capture" for _, _, mode in schedule):
-        assert moe_aff_eps is None, "--moe_affinity_eps is not implemented for models with repeated layers"
 
     # Iterate over modules
     for step, (idx, instance, mode) in enumerate(schedule):
@@ -1766,9 +1764,11 @@ def main(args, job_state):
                         aff_store = merge_affinity_stores(aff_stores)
                         aff_stores = None
                     if idx in pending_H:
-                        earlier_H, earlier_sens = pending_H.pop(idx)
+                        earlier_H, earlier_sens, earlier_aff = pending_H.pop(idx)
                         merge_capture(capture_H, earlier_H)
                         merge_out_sensitivity(capture_sens, earlier_sens)
+                        if earlier_aff is not None:
+                            aff_store = merge_affinity_stores([earlier_aff, aff_store] if aff_store else [earlier_aff])
                     print(f" -- Captured: {module.key}" + slice_str + pass_note, flush = True)
 
                     # More feedback
@@ -1790,7 +1790,9 @@ def main(args, job_state):
                 # Keep the Hessians for the pass that quantizes; the module stays loaded, unquantized, for
                 # the state advance below
                 assert state is not None and not slicing, "repeated layers need a calibrated, unsliced conversion"
-                pending_H[idx] = (capture_H, capture_sens)
+                pending_H[idx] = (capture_H, capture_sens, aff_store)
+                if aff_store is not None:
+                    aff_store.pop("generator", None)
                 capture_H = capture_sens = None
                 ref_states = {}
                 linears = []
