@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing_extensions import override
 import torch
 
+from ..constants import PAGE_SIZE
 from ..model.config import Config, no_default
 from ..model.model import Model
 from ..util.rope import RopeStyle
@@ -13,17 +14,16 @@ from ..modules.gated_delta_net import GDNState
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
 
-# Ling 3.x Flash (BailingMoeV3ForCausalLM, model_type bailing_hybrid): KDA linear attention with
-# full-rank forget and output gates (no_kda_lora), MLA on every layer_group_size-th layer, the
+# Ling 3.x Flash (bailing_hybrid): KDA linear attention with full-rank forget and output gates
+# (no_kda_lora), interspersed with MLA on a periodic or explicit schedule, the
 # first first_k_dense_replace layers dense, then a DeepSeek-V3-style sigmoid MoE with group-
 # limited routing and one shared expert. Reference: bundled modeling_bailing_moe_v3.py
 # (inclusionAI).
 #
 # Late layers clamp the SwiGLU: act = min(silu(gate), L) * clamp(up, -L, L) with a per-layer L
 # (expert_swiglu_limit_list for the routed experts, share_expert_swiglu_limit_list for the shared
-# expert, 0 = off). The bundled HF modeling ignores the lists; inclusionAI's vLLM
-# (SwigluStepAndMul) and SGLang (BailingMoeV3MLP) apply them. This is exllamav3's act_limit with
-# activation_fn "silu" (as in Step-3.5), which every MoE/MLP tier implements.
+# expert, 0 = off). The 3.3 publisher code applies both lists. This is exllamav3's act_limit
+# with activation_fn "silu", which every MoE/MLP tier implements.
 
 
 class BailingHybridConfig(Config):
@@ -45,14 +45,23 @@ class BailingHybridConfig(Config):
         self.num_hidden_layers = self.read_cfg(int, "num_hidden_layers", no_default)
         self.rms_norm_eps = self.read_cfg(float, "rms_norm_eps", no_default)
         self.tie_word_embeddings = self.read_cfg(bool, "tie_word_embeddings", False)
+        for flag in ("use_attention_residual", "use_power_adaptive_activation", "use_latent_moe",
+                     "use_qkv_bias", "use_mla_nope"):
+            self.assert_cfg(bool, flag, False, True)
+        self.assert_cfg(int, "group_norm_size", 1, True)
+        self.assert_cfg(dict, "rope_scaling", None, True)
 
-        # Layer schedule: MLA on every group's last layer and on any tail past the last full group
-        group = self.read_cfg(int, "layer_group_size", no_default)
-        full = self.num_hidden_layers // group * group
-        self.layer_types = [
-            "full_attention" if (idx + 1) % group == 0 or idx >= full else "linear_attention"
-            for idx in range(self.num_hidden_layers)
-        ]
+        group = self.read_cfg([int, list], "layer_group_size", no_default)
+        if isinstance(group, list):
+            if len(group) != self.num_hidden_layers or any(kind not in (0, 1) for kind in group):
+                raise ValueError("Expected one layer_group_size entry (0 = MLA, 1 = KDA) per layer")
+            self.layer_types = ["linear_attention" if kind else "full_attention" for kind in group]
+        else:
+            full = self.num_hidden_layers // group * group
+            self.layer_types = [
+                "full_attention" if (idx + 1) % group == 0 or idx >= full else "linear_attention"
+                for idx in range(self.num_hidden_layers)
+            ]
 
         # KDA: one head geometry for q, k and v, full-rank gates, "safe gate" lower bound
         self.assert_cfg(bool, "no_kda_lora", True, True)
@@ -71,10 +80,25 @@ class BailingHybridConfig(Config):
         self.v_head_dim = self.read_cfg(int, "v_head_dim", no_default)
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         self.head_dim = self.qk_head_dim
+        interleave = self.read_cfg(bool, "rope_interleave", True)
         self.rope_settings = self.read_rope_settings_default(
-            RopeStyle.GPTJ,
+            RopeStyle.GPTJ if interleave else RopeStyle.NEOX,
             override_head_dim = self.qk_rope_head_dim,
         )
+        self.rope_settings.rotary_dim = self.qk_rope_head_dim
+        self.index_compress_ratio = self.read_cfg(int, "index_compress_ratio", 1)
+        if self.index_compress_ratio > 1:
+            self.assert_cfg(bool, "index_weighted_pooling", True)
+            self.assert_cfg(str, "index_k_norm_type", "LayerNorm")
+            self.assert_cfg(bool, "indexer_rope_interleave", interleave)
+            self.index_n_heads = self.read_cfg(int, "index_n_heads", no_default)
+            self.index_head_dim = self.read_cfg(int, "index_head_dim", no_default)
+            self.index_topk = self.read_cfg(int, "index_topk", no_default)
+            self.index_norm_eps = self.read_cfg(float, "index_k_norm_eps", self.rms_norm_eps)
+            if self.index_topk <= 0 or self.index_topk % self.index_compress_ratio:
+                raise ValueError("index_topk must be a positive multiple of index_compress_ratio")
+            if PAGE_SIZE % self.index_compress_ratio:
+                raise ValueError("Ling indexer pools must fit evenly inside a cache page")
         self.sm_scale = self.qk_head_dim ** -0.5
         gate = self.read_cfg(str, "gated_attention_proj_granularity_type", None)
         assert gate in (None, "head_wise"), f"MLA output gate {gate} is not supported"
@@ -84,6 +108,9 @@ class BailingHybridConfig(Config):
         self.assert_cfg(str, "hidden_act", "silu", True)
         self.intermediate_size = self.read_cfg(int, "intermediate_size", no_default)
         self.moe_intermediate_size = self.read_cfg(int, "moe_intermediate_size", no_default)
+        self.moe_shared_expert_intermediate_size = self.read_cfg(
+            int, "moe_shared_expert_intermediate_size", self.moe_intermediate_size
+        )
         self.num_shared_experts = self.read_cfg(int, "num_shared_experts", 0)
         self.num_experts = self.read_cfg(int, "num_experts", no_default)
         self.num_experts_per_tok = self.read_cfg(int, "num_experts_per_tok", no_default)
@@ -96,6 +123,8 @@ class BailingHybridConfig(Config):
         self.mlp_layer_types = ["dense" if idx < first_k_dense else "sparse" for idx in range(self.num_hidden_layers)]
         self.act_limits = self.read_cfg(list, "expert_swiglu_limit_list", [0] * self.num_hidden_layers)
         self.shared_act_limits = self.read_cfg(list, "share_expert_swiglu_limit_list", [0] * self.num_hidden_layers)
+        if len(self.act_limits) != self.num_hidden_layers or len(self.shared_act_limits) != self.num_hidden_layers:
+            raise ValueError("Expected one entry per layer in expert_swiglu_limit_list and share_expert_swiglu_limit_list")
 
         # MTP head: one DeepSeek-V3-style layer stored past the trunk (model.layers.N), see
         # bailing_hybrid_mtp.py. The clamp lists cover the trunk only
@@ -106,6 +135,19 @@ class BailingHybridConfig(Config):
 
 def bailing_mla(config, key, layer_idx, qbits_key = "bits"):
     """MLA with the head-wise sigmoid output gate (g_proj) and `dense` as the output projection"""
+    csa = {}
+    if config.index_compress_ratio > 1:
+        csa = dict(
+            key_kv_b = ("w_kc", "w_vc"),
+            indexer_mode = "full",
+            index_n_heads = config.index_n_heads,
+            index_head_dim = config.index_head_dim,
+            index_topk = config.index_topk,
+            index_norm_eps = config.index_norm_eps,
+            index_kpool = config.index_compress_ratio,
+            index_kpool_mode = "bailing",
+            index_keys = {"ape": "wk_gate_ape", "gate": "wk_gate"},
+        )
     return MLAttention(
         config = config,
         key = key,
@@ -126,6 +168,7 @@ def bailing_mla(config, key, layer_idx, qbits_key = "bits"):
         out_dtype = torch.float,
         select_hq_bits = 2,
         qbits_key = qbits_key,
+        **csa,
     )
 
 
@@ -157,7 +200,7 @@ def bailing_moe(config, key, act_limit, shared_act_limit, qbits_key = "bits"):
             config = config,
             key = f"{key}.shared_experts",
             hidden_size = config.hidden_size,
-            intermediate_size = config.moe_intermediate_size * config.num_shared_experts,
+            intermediate_size = config.moe_shared_expert_intermediate_size * config.num_shared_experts,
             key_up = "up_proj",
             key_gate = "gate_proj",
             key_down = "down_proj",
@@ -304,3 +347,15 @@ class BailingHybridModel(Model):
         input_ids = prepare_for_attn(input_ids, params)
         prepare_for_recurrence(input_ids, params, self)
         return input_ids
+
+
+class BailingHybridVLConfig(BailingHybridConfig):
+    arch_string = "BailingMoeV3VLForConditionalGeneration"
+
+    def __init__(self, directory: str, **kwargs):
+        super().__init__(directory, config_key = "text_config", **kwargs)
+        self.model_classes["text"] = BailingHybridVLModel
+
+
+class BailingHybridVLModel(BailingHybridModel):
+    config_class = BailingHybridVLConfig

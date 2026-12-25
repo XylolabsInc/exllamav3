@@ -102,7 +102,7 @@ class MLAttention(Module):
         key_q_a_norm: str = "q_a_layernorm",
         key_kv_a: str = "kv_a_proj_with_mqa",
         key_kv_a_norm: str = "kv_a_layernorm",
-        key_kv_b: str = "kv_b_proj",
+        key_kv_b: str | tuple[str, str] = "kv_b_proj",
         key_o: str = "o_proj",
         key_head_gate: str | None = None,
         key_out_gate: str | None = None,
@@ -187,9 +187,11 @@ class MLAttention(Module):
         # as the logits, all in fp32), normalized and rotated at the pool's first position. Queries
         # rotate their trailing rope dims, and a query always takes its own pool raw, scoring only the
         # index_topk / index_kpool - 1 best pools that closed before it
-        assert index_kpool_mode in ("gate", "proj")
+        assert index_kpool_mode in ("gate", "proj", "bailing")
         self.index_kpool_mode = index_kpool_mode
         self.index_kpool_own = index_kpool_mode == "proj"
+        # Bailing's budget counts complete pools; the unfinished pool is always visible.
+        self.index_sparse_threshold = index_topk + (index_kpool - 1 if index_kpool_mode == "bailing" else 0)
         self.index_keys = {
             "wq_b": "wq_b", "wk": "wk", "k_norm": "k_norm", "weights": "weights_proj",
             "ape": "index_kpool_compress_ape", "gate": "index_kpool_compress_gate",
@@ -204,7 +206,7 @@ class MLAttention(Module):
         # Cache layers allocate a per-token indexer-key plane for layers that score selections
         self.idx_plane_dim = (
             None if indexer_mode != "full" else
-            index_head_dim * 2 if index_kpool and index_kpool_mode == "gate" else index_head_dim
+            index_head_dim * 2 if index_kpool and index_kpool_mode != "proj" else index_head_dim
         )
 
         # Learned per-head sink logit in the softmax denominator ({key}.{key_sinks}, fp32), and a causal
@@ -233,6 +235,7 @@ class MLAttention(Module):
         self.idx_wk = None
         self.idx_k_norm = None
         self.idx_weights = None
+        self.idx_gate_proj = None
         # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
         self._lora_epoch = -1
         self._lora_any = False
@@ -333,10 +336,11 @@ class MLAttention(Module):
 
         ik = self.index_keys
         if indexer_mode == "full":
-            assert q_lora_rank is not None, "DSA indexer queries project from the q_a latent"
+            assert q_lora_rank is not None or index_kpool_mode == "bailing", \
+                "DSA indexer queries project from the q_a latent"
             self.idx_wq_b = _sub("idx_wq_b", lambda: Linear(
-                config, f"{key}.{key_indexer}.{ik['wq_b']}", q_lora_rank, index_n_heads * index_head_dim,
-                qmap = qmap + ".q_a" if qmap is not None else None,
+                config, f"{key}.{key_indexer}.{ik['wq_b']}", q_lora_rank or hidden_size, index_n_heads * index_head_dim,
+                qmap = qmap + ".q_a" if qmap is not None and index_kpool_mode != "bailing" else None,
                 out_dtype = torch.half, trim_padded_out = True,
                 select_hq_bits = select_hq_bits, qbits_key = qbits_key,
             ))
@@ -353,6 +357,11 @@ class MLAttention(Module):
                 config, f"{key}.{key_indexer}.{ik['weights']}", hidden_size, index_n_heads,
                 qmap = None, out_dtype = torch.half, pad_to = 1,
             ))
+            if index_kpool_mode == "bailing":
+                self.idx_gate_proj = _sub("idx_gate_proj", lambda: Linear(
+                    config, f"{key}.{key_indexer}.{ik['gate']}", hidden_size, index_head_dim,
+                    qmap = None, out_dtype = torch.half, pad_to = 1,
+                ))
 
         if self.window_ring:
             self.caps.update({
@@ -411,7 +420,7 @@ class MLAttention(Module):
     def optimizer_targets(self):
         q = (self.q_a_proj.optimizer_targets() if self.q_a_proj else []) + \
             self.q_proj.optimizer_targets() + \
-            (self.idx_wq_b.optimizer_targets() if self.idx_wq_b else [])
+            (self.idx_wq_b.optimizer_targets() if self.idx_wq_b is not None and self.idx_wq_b.qmap else [])
         kv = self.kv_a_proj_with_mqa.optimizer_targets() + \
             (self.out_gate.optimizer_targets() if self.out_gate else [])
         o = self.o_proj.optimizer_targets()
@@ -440,7 +449,7 @@ class MLAttention(Module):
                 self.idx_kpool_gate = raw("pool_gate", torch.float)
                 self.idx_kpool_value = raw("pool_value", torch.float)
                 self.idx_kpool_norm = raw("pool_norm", torch.float)
-            else:
+            elif self.index_kpool_mode == "gate":
                 self.idx_kpool_gate = raw("gate", torch.half)
 
         if self.key_sinks is not None and self.sinks is None:
@@ -462,6 +471,20 @@ class MLAttention(Module):
         # kv_b_proj maps the latent to per-head K-nope and V. Attention never applies it as that
         # GEMM; the halves fold into the query/output (decode) or up-project past tiles (prefill)
         if self.w_uk_flat is not None:
+            return
+        H, nope, v, D_c = self.num_q_heads, self.qk_nope_head_dim, self.v_head_dim, self.kv_lora_rank
+        if isinstance(self.key_kv_b, tuple):
+            # Ling 3.3 publishes the two absorbed matrices separately, without FP8 scales.
+            key_k, key_v = self.key_kv_b
+            stc = self.config.stc
+            wk = stc.get_tensor(f"{self.key}.{key_k}", device, no_defer = True, arena = False)
+            wv = stc.get_tensor(f"{self.key}.{key_v}", device, no_defer = True, arena = False)
+            if wk.shape != (H, nope, D_c) or wv.shape != (H, D_c, v):
+                raise ValueError(f"{self.key}: unexpected absorbed K/V shapes {wk.shape}, {wv.shape}")
+            if any(not w.is_floating_point() or w.element_size() < 2 for w in (wk, wv)):
+                raise ValueError(f"{self.key}: split MLA projections require unquantized weights")
+            self.w_uk_flat = wk.half().permute(2, 0, 1).contiguous().view(D_c, H * nope)
+            self.w_uv_flat = wv.half().permute(1, 0, 2).contiguous().view(D_c, H * v)
             return
         # Source only: the halves are copied into w_uk_flat / w_uv_flat below and w is dropped,
         # so it stays out of the loader's slab blocks
@@ -485,7 +508,6 @@ class MLAttention(Module):
         assert w.shape == (self.num_q_heads * (self.qk_nope_head_dim + self.v_head_dim),
                            self.kv_lora_rank), \
             f"{self.key}.{self.key_kv_b}: unexpected shape {tuple(w.shape)}"
-        H, nope, v, D_c = self.num_q_heads, self.qk_nope_head_dim, self.v_head_dim, self.kv_lora_rank
         w = w.view(H, nope + v, D_c)
         self.w_uk_flat = torch.empty((D_c, H * nope), dtype = torch.half, device = device)
         self.w_uk_flat.view(D_c, H, nope).copy_(w[:, :nope, :].permute(2, 0, 1))
@@ -509,8 +531,13 @@ class MLAttention(Module):
             D_c = self.kv_lora_rank
             uk = self.w_uk_flat.view(D_c, H, nope).permute(1, 2, 0)
             uv = self.w_uv_flat.view(D_c, H, v).permute(1, 2, 0)
-            t[f"{self.key}.{self.key_kv_b}.weight"] = \
-                torch.cat([uk, uv], dim = 1).reshape(H * (nope + v), D_c).contiguous()
+            if isinstance(self.key_kv_b, tuple):
+                key_k, key_v = self.key_kv_b
+                t[f"{self.key}.{key_k}"] = uk.contiguous()
+                t[f"{self.key}.{key_v}"] = uv.transpose(1, 2).contiguous()
+            else:
+                t[f"{self.key}.{self.key_kv_b}.weight"] = \
+                    torch.cat([uk, uv], dim = 1).reshape(H * (nope + v), D_c).contiguous()
         # K-pool compression parameters are raw (unquantized) module tensors, carried as-is
         if self.idx_kpool_ape is not None:
             pre = f"{self.key}.{self.key_indexer}."
@@ -519,7 +546,7 @@ class MLAttention(Module):
                 t[pre + self.index_keys["pool_gate"]] = self.idx_kpool_gate.contiguous()
                 t[pre + self.index_keys["pool_value"]] = self.idx_kpool_value.contiguous()
                 t[pre + self.index_keys["pool_norm"]] = self.idx_kpool_norm.contiguous()
-            else:
+            elif self.index_kpool_mode == "gate":
                 t[pre + self.index_keys["gate"]] = self.idx_kpool_gate.contiguous()
         if self.sinks is not None:
             t[f"{self.key}.{self.key_sinks}"] = self.sinks.contiguous()
@@ -552,7 +579,7 @@ class MLAttention(Module):
         self._lora_any = has_runtime_lora(
             self.q_proj, self.q_a_proj, self.kv_a_proj_with_mqa, self.o_proj,
             self.idx_wq_b, self.idx_wk, self.idx_weights,
-            self.head_gate, self.out_gate,
+            self.head_gate, self.out_gate, self.idx_gate_proj,
         )
 
     @override
@@ -643,6 +670,8 @@ class MLAttention(Module):
         first qk_rope_head_dim dims rotate (interleaved pairing, same table as the main
         attention); k_norm is a biased LayerNorm applied before the rotation."""
         k = self.idx_wk.forward(x, params)
+        if self.index_kpool_mode == "bailing":
+            return torch.cat((k, self.idx_gate_proj.forward(x, params)), dim = -1)
         k = self.idx_k_norm.forward(k, params, out_dtype = torch.half).contiguous()
         if self.index_kpool_mode == "proj":
             # The plane holds the normalized key; pooling projects and rotates it (_kpool_proj)
@@ -753,7 +782,8 @@ class MLAttention(Module):
         return indices
 
 
-    def _update_pool_plane(self, idx_layer, block_table, host_seqlens, seqlen, inv_freq = None, shift = None):
+    def _update_pool_plane(self, idx_layer, block_table, host_seqlens, seqlen, inv_freq = None, shift = None,
+                           params = None):
         """
         Incrementally extend the pooled-key plane with the pools completed by this chunk's
         append. A pool's key is the (gate_scores + APE)-softmax-weighted mean of its
@@ -772,14 +802,13 @@ class MLAttention(Module):
         proj = self.index_kpool_mode == "proj"
         flat = plane.view(-1, D_i if proj else 2 * D_i)
         ape = self.idx_kpool_ape
-        for b in range(block_table.shape[0] if block_table.dim() == 2 else 1):
+        for b, bt in enumerate(block_table):
             pos0 = host_seqlens[b]
             first_pool = pos0 // P
             last_pool = (pos0 + seqlen) // P
             n_new = last_pool - first_pool
             if n_new <= 0:
                 continue
-            bt = block_table[b]
             tok = torch.arange(first_pool * P, last_pool * P, device = plane.device)
             rows = bt[tok // epp].long() * epp + tok % epp
             if proj:
@@ -789,15 +818,31 @@ class MLAttention(Module):
                     shift[b] if shift is not None and table is None else None,
                 )
             else:
-                members = flat[rows].view(n_new, P, 2 * D_i).float()
-                keys, gates = members[..., :D_i], members[..., D_i:]
-                probs = torch.softmax(gates + ape.unsqueeze(0), dim = 1)
-                pool_keys = (probs * keys).sum(dim = 1).to(torch.half)
+                members = flat[rows].view(n_new, P, 2 * D_i)
+                pool_keys = self._weighted_index_pool(members, ape).to(members.dtype)
+                if self.index_kpool_mode == "bailing":
+                    pos = tok[::P].int()
+                    if shift is not None:
+                        pos = pos + shift[b]
+                    table = inv_freq[b : b + 1] if inv_freq is not None and inv_freq.dim() == 3 else inv_freq
+                    pool_keys = self._finish_bailing_pool(pool_keys, pos, table, params)
             idx_layer.update_pool_direct(
                 torch.tensor([first_pool], dtype = torch.int32, device = plane.device),
-                bt.unsqueeze(0) if bt.dim() == 1 else bt,
+                bt.unsqueeze(0),
                 pool_keys.unsqueeze(0),
             )
+
+
+    def _weighted_index_pool(self, members, ape):
+        keys, gates = members.float().split(self.index_head_dim, dim = -1)
+        return (keys * torch.softmax(gates + ape, dim = 1)).sum(dim = 1)
+
+
+    def _finish_bailing_pool(self, pooled, pos, inv_freq, params):
+        # Pool raw features first, then normalize and rotate at the pool's first token.
+        keys = self.idx_k_norm.forward(pooled, params, out_dtype = pooled.dtype).contiguous()
+        self._indexer_rope_(keys[None, :, None], 0, None, pos.reshape(1, -1).contiguous(), inv_freq)
+        return keys
 
 
     def _kpool_proj(self, members: torch.Tensor, first_pool: int, inv_freq = None, shift = None) -> torch.Tensor:
@@ -831,8 +876,8 @@ class MLAttention(Module):
         (index_kpool consecutive tokens per entry), selections expand back to raw indices,
         and the query's incomplete tail pool is appended as raw tokens. Paged path scores
         the incrementally maintained pooled plane through the tiled scorer (compress_rate
-        gives the per-query causal pool bound); the cache-less path (k_idx_chunk, packed
-        [k || gate] rows) builds pools eagerly. Returns -1-padded int32 indices.
+        gives the per-query causal pool bound); the cache-less path builds pools eagerly.
+        Returns -1-padded int32 indices.
         """
         import torch.nn.functional as F
         from .attention_fn.dsa_triton import dsa_indexer_scores
@@ -840,7 +885,8 @@ class MLAttention(Module):
         from ..util.tensor import g_tensor_cache
 
         H_i, D_i, P = self.index_n_heads, self.index_head_dim, self.index_kpool
-        q_idx = self.idx_wq_b.forward(q_resid, params).view(bsz, seqlen, H_i, D_i).contiguous()
+        q_idx = self.idx_wq_b.forward(x if q_resid is None else q_resid, params)
+        q_idx = q_idx.view(bsz, seqlen, H_i, D_i).contiguous()
         w = self.idx_weights.forward(x, params)
         # own: a query scores the pools that closed before its own pool (pool < pos // P) and takes its
         # own pool raw, complete or not; otherwise it scores every complete pool up to its position
@@ -848,6 +894,8 @@ class MLAttention(Module):
         own = self.index_kpool_own
         if own:
             self._indexer_rope_(q_idx, position, positions, position_ids, inv_freq, trailing = True)
+        elif self.index_kpool_mode == "bailing":
+            self._indexer_rope_(q_idx, position, positions, position_ids, inv_freq)
         sel_pools = self.index_topk // P - (1 if own else 0)
         tail_w = P if own else (P - 1 if self.index_kpool_tail else 0)
 
@@ -875,6 +923,26 @@ class MLAttention(Module):
             rows = indices[b * seqlen : (b + 1) * seqlen]
             rows[:, base_cols : base_cols + tail_w] = tail.int()
 
+        if pool_plane is None and self.index_kpool_mode == "bailing":
+            from ..constants import PAGE_SIZE
+
+            # Cache-less MLA uses an identity block table. Stage the complete index pools
+            # in that same layout to use the tiled scorer without a full query-by-pool matrix.
+            epp = PAGE_SIZE // P
+            n_pools = seqlen // P
+            pools = k_idx_chunk.new_empty((bsz, block_table.shape[1] * epp, D_i))
+            token = torch.arange(n_pools, device = x.device, dtype = torch.int32) * P
+            for b in range(bsz):
+                members = k_idx_chunk[b, :n_pools * P].view(n_pools, P, 2 * D_i)
+                keys = self._weighted_index_pool(members, self.idx_kpool_ape).to(pools.dtype)
+                if position_ids is not None:
+                    pos = position_ids[b, :n_pools * P:P]
+                else:
+                    pos = token + (positions.view(-1)[b] if positions is not None else position)
+                table = inv_freq[b : b + 1] if inv_freq is not None and inv_freq.dim() == 3 else inv_freq
+                pools[b, :n_pools].copy_(self._finish_bailing_pool(keys, pos.int(), table, params))
+            pool_plane = pools.view(-1, epp, D_i)
+
         if pool_plane is not None:
             # Paged pooled plane: same slab/tile structure as _indexer_topk, entries are
             # pools. dsa_indexer_scores' causal bound (q_pos0 + r + 1) // compress_rate is
@@ -883,6 +951,7 @@ class MLAttention(Module):
             epp = pool_plane.shape[1]
             slab = 256
             t_tile = max(epp, _score_tile // epp * epp)
+            score_dtype = torch.float if self.index_kpool_mode == "bailing" else torch.half
             for b in range(bsz):
                 base_cols = 0
                 for r0 in range(0, seqlen, slab):
@@ -909,7 +978,7 @@ class MLAttention(Module):
                     dev = x.device
                     # Fixed score-row stride (see _indexer_topk): a constexpr in the kernel
                     s_stride = -(-t_tile // 128) * 128
-                    s_backing = g_tensor_cache.get(dev, (slab * s_stride,), torch.half, "dsa_stile")
+                    s_backing = g_tensor_cache.get(dev, (slab * s_stride,), score_dtype, "dsa_stile")
                     kp_sel = -(-k_sel // 32) * 32
 
                     if pools_slab <= t_tile:
@@ -920,7 +989,7 @@ class MLAttention(Module):
                         pool_idx = pool_idx[:, :k_sel]
                     else:
                         i_backing = g_tensor_cache.get(dev, (slab * kp_sel,), torch.int32, "dsa_itile")
-                        run_scr = torch.full((rows, k_sel), -float("inf"), dtype = torch.half, device = dev)
+                        run_scr = torch.full((rows, k_sel), -float("inf"), dtype = score_dtype, device = dev)
                         run_idx = torch.full((rows, k_sel), -1, dtype = torch.int32, device = dev)
                         for t0 in range(0, pools_slab, t_tile):
                             t1 = min(t0 + t_tile, pools_slab)
@@ -962,11 +1031,8 @@ class MLAttention(Module):
                     table = inv_freq[b : b + 1] if inv_freq is not None and inv_freq.dim() == 3 else inv_freq
                     pool_keys = self._kpool_proj(plane[: n_pools * P].view(n_pools, P, D_i), 0, table).float()
                 else:
-                    keys, gates = plane[:, :D_i].float(), plane[:, D_i:].float()
-                    gk = keys[: n_pools * P].view(n_pools, P, D_i)
-                    gg = gates[: n_pools * P].view(n_pools, P, D_i)
-                    probs = torch.softmax(gg + self.idx_kpool_ape.unsqueeze(0), dim = 1)
-                    pool_keys = (probs * gk).sum(dim = 1)
+                    members = plane[: n_pools * P].view(n_pools, P, 2 * D_i)
+                    pool_keys = self._weighted_index_pool(members, self.idx_kpool_ape)
 
                 sc = torch.einsum("shd,pd->shp", q_idx[b].float(), pool_keys)
                 sc = F.relu(sc * (D_i ** -0.5))
@@ -1021,6 +1087,9 @@ class MLAttention(Module):
             positions = get_for_device(params, "positions", self.device, None)
             position_ids = get_for_device(params, "position_ids", self.device, None)
             inv_freq = get_for_device(params, "inv_freq", self.device, None)
+        if self.index_kpool_mode == "bailing" and position_ids is not None:
+            position_ids = position_ids.int()
+            positions = None
         if inv_freq is not None and self.table_scale is not None:
             # One rescaled table per forward for the layers of this base on this device
             key = ("inv_freq_scaled", self.device, self.rope_settings.rope_theta)
@@ -1043,7 +1112,7 @@ class MLAttention(Module):
         elif self.indexer_mode is not None:
             assert causal, "DSA indexer layers are causal-only"
             assert host_seqlens is not None
-            sparse = max(host_seqlens) + seqlen > self.index_topk
+            sparse = max(host_seqlens) + seqlen > self.index_sparse_threshold
         else:
             sparse = False
         # Sinks and windows exist in the gathered kernel only: a dense or windowed layer hands it the
@@ -1226,11 +1295,13 @@ class MLAttention(Module):
             idx_layer.update_idx_direct(cache_seqlens, block_table, k_idx, seqlen)
             if self.index_kpool:
                 # Where the rows' positions leave their cache slots (text after an image), by how much
-                if positions is not None:
+                if position_ids is not None and self.index_kpool_mode == "bailing":
+                    shift = position_ids[:, 0].int() - cache_seqlens.view(-1).int()
+                elif positions is not None:
                     shift = positions.view(-1).int() - cache_seqlens.view(-1).int()
                 else:
                     shift = position - cache_seqlens.view(-1).int()
-                self._update_pool_plane(idx_layer, block_table, host_seqlens, seqlen, inv_freq, shift)
+                self._update_pool_plane(idx_layer, block_table, host_seqlens, seqlen, inv_freq, shift, params)
         return k_idx
 
 
@@ -1323,7 +1394,7 @@ class MLAttention(Module):
         if self.window:
             width, bound = min(self.window, t_max), self.window
         elif self.indexer_mode is not None:
-            width, bound = t_max, self.index_topk
+            width, bound = t_max, self.index_sparse_threshold
         else:
             width, bound = t_max, 1 << max(t_max - 1, 31).bit_length()
         k_pad = -(-bound // 32) * 32
@@ -1392,6 +1463,13 @@ class MLAttention(Module):
         cache = params.get("cache")
         block_table = get_for_device(params, "block_table", self.device)
         cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
+        if self.index_kpool_mode == "bailing" and self.indexer_mode == "full":
+            position_ids = params.get("position_ids")
+            if position_ids is not None and (
+                position_ids.shape != (bsz, seqlen) or
+                not torch.all(position_ids[:, 1:] - position_ids[:, :-1] == 1)
+            ):
+                raise ValueError("Cached Ling indexer requires linear, unit-step position_ids in each sequence")
         assert params.get("non_causal_spans") is None, \
             "MLAttention does not support non-causal spans"
 
@@ -1451,7 +1529,7 @@ class MLAttention(Module):
             idx_layer = layer if self.idx_plane_dim else None
             sub_seq = max(1, sub // bsz)
 
-            full_sparse = self.indexer_mode is not None and max(host_seqlens) + seqlen > self.index_topk
+            full_sparse = self.indexer_mode is not None and max(host_seqlens) + seqlen > self.index_sparse_threshold
             full_gathered = (self.sinks is not None or self.window > 0) and not full_sparse
             # Full-indexer DSA layers publish dsa_topk_indices for any subsequent shared-indexer layer
             collect_dsa = self.indexer_mode == "full" and full_sparse
@@ -1512,7 +1590,7 @@ class MLAttention(Module):
                         sel_t = self._visible_indices(bsz, dt, hs_sub, x.device, None, cs_sub)[0].view(bsz, dt, -1)
                     if collect_dsa:
                         if full_dsa_idx is None:
-                            k_pad = -(-self.index_topk // 32) * 32
+                            k_pad = -(-self.index_sparse_threshold // 32) * 32
                             full_dsa_idx = torch.full((bsz, seqlen, k_pad), -1, dtype = torch.int32, device = x.device)
                         w_copy = min(sel_t.shape[-1], full_dsa_idx.shape[-1])
                         full_dsa_idx[:, t0:t1, :w_copy].copy_(sel_t[:, :, :w_copy])
@@ -1583,7 +1661,7 @@ class MLAttention(Module):
             # graph runs the rest of the block through it
             bsz, seqlen, _ = x.shape
             idx_layer = layer if self.idx_plane_dim else None
-            sparse = self.indexer_mode is not None and max(host_seqlens) + seqlen > self.index_topk
+            sparse = self.indexer_mode is not None and max(host_seqlens) + seqlen > self.index_sparse_threshold
             k_idx = self._indexer_update(
                 x, params, idx_layer, cache_seqlens, block_table, host_seqlens, seqlen,
                 position, positions, position_ids, None,
@@ -1866,7 +1944,7 @@ class MLAttention(Module):
         from ..constants import PAGE_SIZE
         num_pages = (layer.qk if quant else layer.k).shape[0]
         t_syn = num_pages * PAGE_SIZE - chunk
-        if t_syn + chunk <= self.index_topk:
+        if t_syn + chunk <= self.index_sparse_threshold:
             return   # cache too small to ever reach the sparse regime
         if quant:
             layer.qk[0].zero_()
@@ -1903,6 +1981,7 @@ class MLAttention(Module):
     _tp_submodules = (
         "q_proj", "q_a_proj", "q_a_layernorm", "q_b_proj", "kv_a_proj_with_mqa",
         "kv_a_layernorm", "o_proj", "idx_wq_b", "idx_wk", "idx_k_norm", "idx_weights", "head_gate", "out_gate",
+        "idx_gate_proj",
     )
     _tp_tensors = ("w_uk_flat", "w_uv_flat", "idx_kpool_ape", "idx_kpool_gate", "idx_kpool_value", "idx_kpool_norm",
                    "sinks")
@@ -1911,12 +1990,14 @@ class MLAttention(Module):
         stc = self.config.stc
         linears = [m for m in (getattr(self, n) for n in self._tp_submodules) if isinstance(m, Linear)]
         storage = sum(m.storage_size() for m in linears)
-        storage += sum(stc.get_tensor_sizes(f"{self.key}.{self.key_kv_b}"))
+        kv_keys = self.key_kv_b if isinstance(self.key_kv_b, tuple) else (self.key_kv_b,)
+        storage += sum(sum(stc.get_tensor_sizes(f"{self.key}.{name}")) for name in kv_keys)
         for n in ("q_a_layernorm", "kv_a_layernorm", "idx_k_norm"):
             if getattr(self, n) is not None:
                 storage += sum(stc.get_tensor_sizes(getattr(self, n).key))
-        if self.index_kpool:
-            for n in ("index_kpool_compress_ape", "index_kpool_compress_gate"):
+        if self.index_kpool and self.indexer_mode == "full":
+            names = ("ape",) if self.idx_gate_proj is not None else ("ape", "gate")
+            for n in (self.index_keys[name] for name in names):
                 storage += sum(stc.get_tensor_sizes(f"{self.key}.{self.key_indexer}.{n}"))
         for cl in self.cache_layers:
             storage += cl.storage_size()

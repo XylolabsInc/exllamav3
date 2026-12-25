@@ -33,7 +33,7 @@ from .inkling2_loop import Inkling2LoopModel
 from .hyperclovax import HyperClovaxModel
 from .iquestcoder import IQuestCoderModel
 from .kimi_linear import KimiLinearModel
-from .bailing_hybrid import BailingHybridModel
+from .bailing_hybrid import BailingHybridModel, BailingHybridVLModel
 from .laguna import LagunaModel
 from .lfm2 import Lfm2Model
 from .lfm2_moe import Lfm2MoeModel
@@ -110,6 +110,7 @@ ARCHITECTURES = {
         Glm5NextModel,
         KimiLinearModel,
         BailingHybridModel,
+        BailingHybridVLModel,
         GptOssModel,
         HCXVisionV2Model,
         HyV3Model,
