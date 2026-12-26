@@ -12,6 +12,10 @@ from collections import deque
 import torch
 import triton
 
+from ...util.triton_patch import monkeypatch_triton_autotuner_thread_safety
+
+monkeypatch_triton_autotuner_thread_safety()
+
 
 def _triton_version() -> tuple[int, int, int]:
     parts = []
