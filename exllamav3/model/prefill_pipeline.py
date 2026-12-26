@@ -32,7 +32,11 @@ write, waits for the route to clear first (flush) and then has them to itself.
 """
 
 
-def _worker(tasks: queue.SimpleQueue, local: threading.local):
+def _worker(tasks: queue.SimpleQueue, local: threading.local, device = None):
+    # With expandable segments, the first allocation of a new thread needs a current CUDA context, and switching
+    # the device alone does not create one: without this, the first requests fail when cuda:0 has no free block left
+    if device is not None and torch.device(device).type == "cuda":
+        torch.cuda.set_device(device)
     local.is_worker = True
     with torch.inference_mode():
         while (task := tasks.get()) is not None:
@@ -122,7 +126,7 @@ class PrefillPipeline:
         self.failed_owners = set()
         self.queues = {device: queue.SimpleQueue() for device in self.route}
         for device, q in self.queues.items():
-            threading.Thread(target = _worker, args = (q, self.local), daemon = True, name = f"prefill-{device}").start()
+            threading.Thread(target = _worker, args = (q, self.local, device), daemon = True, name = f"prefill-{device}").start()
         self.finalizer = weakref.finalize(self, PrefillPipeline._stop, list(self.queues.values()))
 
 
