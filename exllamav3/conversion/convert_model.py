@@ -26,6 +26,7 @@ from ..loader.safetensors_alt import save_file, safe_open
 import contextlib, os, shutil, signal
 import json
 import threading
+import tempfile
 from pathlib import Path
 from collections import deque
 import re
@@ -49,6 +50,7 @@ parser.add_argument("-b", "--bits", type = float, help = "Bits per weight")
 parser.add_argument("-rcp", "--recipe", type = str, default = None, help = "Per-tensor bitrate recipe (YAML from sc_optimize.py, or hand-written), used in place of the budgeted allocation from --bits / --head_bits. Tensor keys may be wildcard patterns, resolved top to bottom (later entries override).")
 parser.add_argument("-hb", "--head_bits", type = float, default = None, help = "Bits per weight, output (head) layer: 1-8, 1.5/2.5/3.5 (mul1 codebook), or 16 to store unquantized, default: 6")
 parser.add_argument("-mb", "--mtp_bits", type = float, default = None, help = "Bits per weight, MTP layers: 1-8, 1.5/2.5/3.5 (mul1 codebook), or 16 to store unquantized, default: 4")
+parser.add_argument("--dspark-only", action="store_true", help="Convert the publisher's Ling DSpark folder (-i) and append it to an existing EXL3 target (-o).")
 parser.add_argument("-vb", "--vision_bits", type = int, default = None, help = "Bits per weight, vision model layers, 1-8, or 16 to store unquantized, default: architecture's default (6 for validated towers, else 16)")
 parser.add_argument("-hq", "--hq", type = int, nargs = "?", const = 1, default = 0, help = "Increase bitrate of select layers for supported models (MoE mostly): each promoted module's floor rises by its select_hq_bits above the base rate; -hq 2 doubles the promotion (-hq N: N times)")
 parser.add_argument("-ngb", "--ngram_bits", type = int, default = None, help = "Bits per weight for hashed n-gram embedding tables, 1-8, default: --bits rounded")
@@ -1414,6 +1416,105 @@ def clear_temp_files(args):
         del args["clear_files"]
 
 
+@contextlib.contextmanager
+def quantize_ling_dspark(args, draft, devices, eff_ratios):
+    from .ling_dspark import check_mtp_bits
+
+    bits = args["mtp_bits"]
+    check_mtp_bits(bits)
+    if bits == 16:
+        yield None
+        return
+    # Target Hessians and bit allocation belong to the trunk. The companion uses its
+    # exact requested rate and the ordinary uncalibrated EXL3 linear quantizer.
+    qargs = {**args, "hessians": None, "out_scales_hessian": False, "hessians_two_sided": False}
+    context = draft.config
+    device = torch.device(devices[0])
+    with tempfile.TemporaryDirectory(prefix="dspark-quant-", dir=args["work_dir"]) as directory:
+        for idx, module in enumerate(draft.modules):
+            linears = [m for m in module if isinstance(m, Linear) and m.qmap is not None]
+            if not linears:
+                continue
+            strategy = dict.fromkeys((m.key for m in linears), bits)
+            clear_temp_buffers()
+            free_mem()
+            try:
+                context.stc.begin_deferred_load()
+                try:
+                    for linear in linears:
+                        linear.load(device, keep_source_weights=True)
+                    context.stc.end_deferred_load()
+                except BaseException:
+                    context.stc.abort_deferred_load()
+                    raise
+                context.stc.close()
+                assert all(isinstance(linear.inner, LinearFP16) for linear in linears)
+                image_dump(qargs, linears)
+                for linear in linears:
+                    if not exl3_quantize.NO_SWAP:
+                        linear.inner.swap_cpu()
+                if len(linears) >= len(devices) and not qargs["image_dump"]:
+                    quantize_linears_parallel(qargs, linears, context, strategy, idx, devices,
+                                              eff_ratios("quant_thread"), None, None)
+                else:
+                    quantize_linears_single(qargs, linears, context, strategy, idx, devices,
+                                            eff_ratios("quant_tiles"), None, None)
+                tensors = {key: value for linear in linears for key, value in linear.get_tensors().items()}
+                save_file(tensors, os.path.join(directory, module.key + ".safetensors"))
+                del tensors
+            finally:
+                for linear in linears:
+                    linear.unload()
+                context.stc.close()
+                context.stc.release_arena()
+        yield directory
+
+
+def give_threads_a_cuda_context(device):
+    """A new thread has no CUDA context, and PyTorch makes none for the first device. With expandable segments its first
+    allocation then fails with "CUDA driver error: initialization error"."""
+    run = threading.Thread.run
+
+    def start(self):
+        torch.cuda.set_device(device)
+        run(self)
+
+    threading.Thread.run = start
+
+
+@torch.inference_mode()
+def convert_dspark_only(cli):
+    from .ling_dspark import check_destination, check_mtp_bits, install_draft
+
+    if not all((cli.in_dir, cli.out_dir, cli.work_dir)) or cli.resume:
+        raise ValueError("--dspark-only requires -i PUBLISHER_DRAFT -o EXL3_TARGET -w WORK_DIR and doesn't support --resume.")
+    args = vars(cli).copy()
+    args["mtp_bits"] = cli.mtp_bits if cli.mtp_bits is not None else 4
+    if float(args["mtp_bits"]).is_integer():
+        args["mtp_bits"] = int(args["mtp_bits"])  # argparse gives a float, the quantizer needs a whole number
+    args["shard_size"] = cli.shard_size if cli.shard_size is not None else 8192
+    if args["shard_size"] <= 0 or cli.codebook not in ("mul1", "mcg", "3inst"):
+        raise ValueError("Expected a positive shard size and a valid EXL3 codebook.")
+    args["apply_out_scales"] = {"auto": None, "always": True, "never": False, "yaqa": None}[cli.out_scales]
+    check_mtp_bits(args["mtp_bits"])
+    check_destination(cli.out_dir)
+    config = Config.from_directory(cli.out_dir, dspark_source=cli.in_dir)
+    if getattr(config, "dspark_bundle", None) is None:
+        raise ValueError("--dspark-only requires a Ling target and a Ling DSpark v1 publisher folder.")
+    draft = Model.from_config(config, component="mtp")
+    devices = [int(d) for d in cli.devices.split(",")]
+    ratios = [int(r) for r in cli.device_ratios.split(",")] if cli.device_ratios else None
+    if ratios is not None and len(ratios) != len(devices):
+        raise ValueError("--devices and --device_ratios must be same length.")
+    if args["mtp_bits"] != 16:
+        give_threads_a_cuda_context(devices[0])
+        check_system()
+        exl3_quantize.NO_SWAP = cli.no_swap or all(is_integrated_device(d) for d in devices)
+        prepare_env(args)
+    with quantize_ling_dspark(args, draft, devices, lambda kind: ratios) as directory:
+        install_draft(args, draft, directory)
+
+
 @torch.inference_mode()
 def main(args, job_state):
     global max_progress, curr_progress, timed_blocks
@@ -1470,6 +1571,10 @@ def main(args, job_state):
 
     # Get model
     config, model, mtp_model, vision_model, tokenizer, use_reference_state = get_base_model(args)
+    dspark = mtp_model is not None and getattr(config, "dspark_bundle", None) is not None
+    if dspark:
+        from .ling_dspark import check_mtp_bits
+        check_mtp_bits(args["mtp_bits"])
     if args.get("hessians"):
         # Precomputed Hessians with an input-side factor replace the online capture: no calibration state, no forward
         # passes. An export with output-side factors only adds two-sided LDLQ to the normal calibrated conversion
@@ -2036,13 +2141,17 @@ def main(args, job_state):
             module.unload()
             del q_tensors
 
-    if mtp_model:
+    if mtp_model and not dspark:
         quantize_side_model(mtp_model, "MTP")
     if vision_model:
         quantize_side_model(vision_model, "vision model")
 
     # Compile model
-    compile_model(args, model, config, tokenizer, mtp_model, vision_model)
+    if dspark:
+        with quantize_ling_dspark(args, mtp_model, devices, eff_ratios) as directory:
+            compile_model(args, model, config, tokenizer, mtp_model, vision_model, dspark_quant_directory=directory)
+    else:
+        compile_model(args, model, config, tokenizer, mtp_model, vision_model)
 
     # All done
     print(" -- All done")
@@ -2050,8 +2159,14 @@ def main(args, job_state):
 
 if __name__ == "__main__":
     _args = parser.parse_args()
-    _in_args, _job_state, _ok, _err = prepare(_args)
-    if not _ok:
-        print(f" !! Error: {_err}")
+    if _args.dspark_only:
+        try:
+            convert_dspark_only(_args)
+        except (ValueError, FileNotFoundError, FileExistsError) as exc:
+            parser.error(str(exc))
     else:
-        main(_in_args, _job_state)
+        _in_args, _job_state, _ok, _err = prepare(_args)
+        if not _ok:
+            print(f" !! Error: {_err}")
+        else:
+            main(_in_args, _job_state)

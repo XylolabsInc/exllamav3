@@ -16,7 +16,12 @@ def dsize(d):
     for _, v in d.items(): size += tsize(v)
     return size
 
-def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model = None):
+def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model = None,
+                  dspark_quant_directory = None):
+
+    dspark_model = None
+    if mtp_model is not None and getattr(config, "dspark_bundle", None) is not None:
+        dspark_model, mtp_model = mtp_model, None
 
     in_dir = args["in_dir"]
     out_dir = args["out_dir"]
@@ -160,6 +165,8 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
             continue
         if f == "model.safetensors.index.json":
             continue
+        if dspark_model is not None and f.startswith("dspark."):
+            continue
         if any(f.endswith(x) for x in [".bin", ".ckpt", ".pth", ".pt"]):
             ignored_files.append(f)
             continue
@@ -192,6 +199,9 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     print(f" -- Writing config.json")
     with open(os.path.join(in_dir, "config.json"), "r") as f:
         config_dict = json.load(f)
+    if dspark_model is not None:
+        for key in config.dspark_bundle.metadata:
+            config_dict.pop(key, None)
 
     qcfg = {
         "quant_method": "exl3",
@@ -246,5 +256,9 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     # Add extra metadata to quant_config
     print(f" -- Creating quantization_config.json")
     create_quantization_config_json(out_dir)
+
+    if dspark_model is not None:
+        from .ling_dspark import install_draft
+        install_draft(args, dspark_model, dspark_quant_directory)
 
     print(f" -- Finished compiling model to {out_dir}")

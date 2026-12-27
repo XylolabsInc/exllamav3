@@ -32,15 +32,31 @@ class BailingHybridConfig(Config):
     def __init__(
         self,
         directory: str,
+        dspark_source: str | None = None,
         **kwargs,
     ):
         from .bailing_hybrid_mtp import BailingHybridMTPModel
+        from .ling_dspark_bundle import LingDSparkBundle
         super().__init__(
             directory,
             {"text": BailingHybridModel, "mtp": BailingHybridMTPModel},
             **kwargs
         )
+        self._read_model_config()
 
+        self.dspark_bundle = LingDSparkBundle.discover(directory, self.config_dict, dspark_source)
+        if self.dspark_bundle is not None:
+            from .ling_dspark import LingDSparkModel
+            from ..loader import SafetensorsCollection
+
+            draft_stc = self.stc
+            if dspark_source is not None:
+                draft_stc = SafetensorsCollection(str(self.dspark_bundle.shards[0]), kwargs.get("load_method"))
+            self.dspark_bundle.validate_namespace(draft_stc)
+            self.dspark_stc = draft_stc
+            self.model_classes["mtp"] = LingDSparkModel
+
+    def _read_model_config(self):
         self.hidden_size = self.read_cfg(int, "hidden_size", no_default)
         self.num_hidden_layers = self.read_cfg(int, "num_hidden_layers", no_default)
         self.rms_norm_eps = self.read_cfg(float, "rms_norm_eps", no_default)
@@ -133,7 +149,7 @@ class BailingHybridConfig(Config):
             self.model_classes.pop("mtp", None)
 
 
-def bailing_mla(config, key, layer_idx, qbits_key = "bits"):
+def bailing_mla(config, key, layer_idx, qbits_key = "bits", attention_cls = MLAttention, **kwargs):
     """MLA with the head-wise sigmoid output gate (g_proj) and `dense` as the output projection"""
     csa = {}
     if config.index_compress_ratio > 1:
@@ -148,7 +164,7 @@ def bailing_mla(config, key, layer_idx, qbits_key = "bits"):
             index_kpool_mode = "bailing",
             index_keys = {"ape": "wk_gate_ape", "gate": "wk_gate"},
         )
-    return MLAttention(
+    return attention_cls(
         config = config,
         key = key,
         layer_idx = layer_idx,
@@ -169,6 +185,7 @@ def bailing_mla(config, key, layer_idx, qbits_key = "bits"):
         select_hq_bits = 2,
         qbits_key = qbits_key,
         **csa,
+        **kwargs,
     )
 
 
